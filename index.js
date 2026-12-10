@@ -1,9 +1,10 @@
-console.log("version: 1.3.2");
+console.log("version: 1.3.3");
 
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const marked = require('marked');
+const { marked } = require('marked');
+const sanitizeHtml = require('sanitize-html');
 const cors = require('cors');
 const multer = require('multer');
 const http = require('http');
@@ -14,7 +15,7 @@ const app = express();
 const server = http.createServer(app);
 const PORT = process.env.UPLOAD_PORT;
 const UPLOAD_DIR = process.env.UPLOAD_DIR;
-const BASE_PATH = '/filemanager';
+const BASE_PATH = '';
 const UPLOAD_LISTEN_ON = process.env.UPLOAD_LISTEN_ON;
 
 app.use(cors());
@@ -71,6 +72,27 @@ const upload = multer({ storage });
 app.post(`${BASE_PATH}/upload`, upload.array('files'), (req, res) => {
     console.log('[upload] Received:', req.files.map(f => f.originalname));
     res.send('Files uploaded successfully');
+});
+
+// Markdown preview endpoint — renders and sanitizes server-side
+app.get(`${BASE_PATH}/preview`, (req, res) => {
+    const relPath = req.query.path;
+    if (!relPath) return res.status(400).send('Missing path');
+    if (!relPath.endsWith('.md')) return res.status(400).send('Not a markdown file');
+
+    const safePath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+    const fullPath = path.join(UPLOAD_DIR, safePath);
+
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        return res.status(404).send('File not found');
+    }
+
+    const text = fs.readFileSync(fullPath, 'utf8');
+    const html = marked.parse(text);
+    res.send(sanitizeHtml(html, {
+        allowedTags: sanitizeHtml.defaults.allowedTags.concat(['h1', 'h2', 'h3', 'img']),
+        allowedAttributes: { ...sanitizeHtml.defaults.allowedAttributes, img: ['src', 'alt'] }
+    }));
 });
 
 // Download endpoint
