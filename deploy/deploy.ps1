@@ -32,7 +32,7 @@ function Run([string]$what, [scriptblock]$cmd) {
 try {
     # 1. Versão coerente
     $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
-    $lock    = (Get-Content (Join-Path $root 'package-lock.json') -Raw | ConvertFrom-Json).version
+    $lock    = (Get-Content (Join-Path $root 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable).version
     $index   = Select-String -Path (Join-Path $root 'index.js') -Pattern 'version: ([\d.]+)' | Select-Object -First 1
     $sw      = Select-String -Path (Join-Path $root 'public\sw.js') -Pattern "filemanager-static-v([\d.]+)" | Select-Object -First 1
     $found   = @{ 'package-lock.json' = $lock; 'index.js' = $index.Matches[0].Groups[1].Value; 'public/sw.js' = $sw.Matches[0].Groups[1].Value }
@@ -51,7 +51,8 @@ try {
     # 3. Backup do que está instalado
     if (-not $SkipBackup) {
         Run "Backup da versão instalada" {
-            ssh clevo @"
+            # sem \r: a checkout no Windows pode ter CRLF e o bash do Clevo não os aceita
+            ssh clevo ((@"
 set -e
 cd ~/docker
 if [ -f filemanager/package.json ]; then
@@ -60,14 +61,17 @@ if [ -f filemanager/package.json ]; then
   if [ ! -e "`$dest" ]; then cp -a filemanager "`$dest"; echo "   backup em ~/docker/`$dest"; else echo "   backup ~/docker/`$dest já existe"; fi
   ls -1dt filemanager-bak-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
 fi
-"@
+"@) -replace "`r", "")
         }
     }
 
     # 4. Copiar
     New-Item -ItemType Directory -Path $staging | Out-Null
     Run "Empacotar a aplicação" {
-        tar -C $root -czf (Join-Path $staging 'app.tgz') index.js package.json package-lock.json Dockerfile public
+        # relative archive name: Git's GNU tar would read "C:" in a full path as a host name
+        Push-Location $staging
+        try { tar -czf app.tgz -C $root index.js package.json package-lock.json Dockerfile public }
+        finally { Pop-Location }
     }
     Run "Copiar para o Clevo" {
         scp -q (Join-Path $staging 'app.tgz') "clevo:$remote/app.tgz"
