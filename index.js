@@ -1,4 +1,4 @@
-console.log("version: 1.4.1");
+console.log("version: 1.4.2");
 
 const express = require('express');
 const fs = require('fs');

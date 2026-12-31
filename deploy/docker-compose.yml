@@ -1,0 +1,21 @@
+# Gestor de ficheiros (Node/Express), para a máquina "clevo".
+# Os ficheiros em si continuam na máquina Windows (192.168.1.192),
+# partilhados por SMB e montados em /mnt/filemanager-uploads (ver /etc/fstab).
+# Exposto só na LAN (192.168.1.10:5031); de fora entra-se por
+# https://filemanager.netclockwork.ddns.net (nginx do Pi), âmbito "ficheiros"
+# (certificados "tudo" ou "familia" — só a família).
+services:
+  filemanager:
+    build: .
+    image: filemanager:latest
+    container_name: filemanager
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - UPLOAD_DIR=/data
+    volumes:
+      - /mnt/filemanager-uploads:/data
+    ports:
+      - "192.168.1.10:5031:5031"
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"

@@ -130,3 +130,15 @@ New-NetFirewallRule -DisplayName "UploadApp 6543" -Direction Inbound -Protocol T
 * [Multer](https://github.com/expressjs/multer)
 * [WS (WebSocket)](https://github.com/websockets/ws)
 * [Chokidar](https://github.com/paulmillr/chokidar)
+
+## Deploy (Clevo)
+
+```powershell
+pwsh deploy/deploy.ps1
+```
+
+Checks that the version matches in `package.json`, `package-lock.json`, `index.js` and `public/sw.js`
+(bump all four on each release), checks the SMB share is mounted on the Clevo, backs up the installed
+version to `~/docker/filemanager-bak-<date>-v<version>` (keeps the 3 newest), copies the app and
+`deploy/docker-compose.yml` to `clevo:~/docker/filemanager`, rebuilds the container and waits for the
+new version to answer on http://192.168.1.10:5031/.
