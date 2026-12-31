@@ -1,4 +1,4 @@
-const CACHE_NAME = 'filemanager-static-v1';  // Bump this to v2, v3, etc. when needed
+const CACHE_NAME = 'filemanager-static-v1.3.4';  // Bump this to v2, v3, etc. when needed
 const STATIC_ASSETS = [
   '/',
   '/content.css',
@@ -39,9 +39,14 @@ self.addEventListener('fetch', event => {
 
   if (isGET && isStatic && isSameOrigin) {
     event.respondWith(
-      caches.match(event.request).then(cached => {
-        return cached || fetch(event.request);
-      })
+      // Network first, so new versions reach installed PWAs; cache only as offline fallback.
+      fetch(event.request)
+        .then(res => {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+          return res;
+        })
+        .catch(() => caches.match(event.request))
     );
   }
 });

@@ -10,10 +10,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const folderSelect = document.getElementById('folderSelect');
     const newFolderInput = document.getElementById('newFolderInput');
     const basePath = window.location.pathname.replace(/\/$/, '');
-    const selectedFilesList = document.createElement('div');
-    selectedFilesList.id = 'selectedFilesList';
-    selectedFilesList.className = 'selected-files';
-    uploadForm.insertAdjacentElement('afterend', selectedFilesList);
+    let selectedFilesList = document.getElementById('selectedFilesList');
+    if (!selectedFilesList) {
+        selectedFilesList = document.createElement('div');
+        selectedFilesList.id = 'selectedFilesList';
+        selectedFilesList.className = 'selected-files';
+        uploadForm.insertAdjacentElement('afterend', selectedFilesList);
+    }
 
     let selectedFiles = [];
 
@@ -62,7 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             left.appendChild(icon);
 
-            if (file.type.startsWith('image/')) {
+            if ((file.type || '').startsWith('image/')) {
                 const preview = document.createElement('img');
                 preview.src = URL.createObjectURL(file);
                 preview.style.width = '40px';
@@ -87,9 +90,13 @@ document.addEventListener('DOMContentLoaded', () => {
             selectedFilesList.appendChild(row);
         });
 
-        const dt = new DataTransfer();
-        selectedFiles.forEach(f => dt.items.add(f));
-        fileInput.files = dt.files;
+        try {
+            const dt = new DataTransfer();
+            selectedFiles.forEach(f => dt.items.add(f));
+            fileInput.files = dt.files;
+        } catch (err) {
+            // Some mobile browsers don't allow this; selectedFiles is what gets uploaded.
+        }
     }
 
     fileInput.addEventListener('change', () => {
@@ -156,10 +163,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (node.name.endsWith('.md')) {
                 link.onclick = e => {
                     e.preventDefault();
-                    fetch(`${basePath}/download?path=${encodedPath}`)
+                    fetch(`${basePath}/preview?path=${encodedPath}`)
                         .then(res => res.text())
-                        .then(text => {
-                            markdownContent.innerHTML = marked.parse(text);
+                        .then(html => {
+                            markdownContent.innerHTML = html;
                             markdownModal.style.display = 'flex';
                         });
                 };
@@ -203,8 +210,6 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedFiles.forEach(file => formData.append('files', file));
 
         progressContainer.innerHTML = '';
-        selectedFilesList.innerHTML = '';
-
         const xhr = new XMLHttpRequest();
         xhr.open('POST', `${basePath}/upload`);
         xhr.upload.addEventListener('progress', e => {
@@ -219,11 +224,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 fileInput.value = '';
                 newFolderInput.value = '';
                 selectedFiles = [];
+                renderSelectedFiles();
                 progressContainer.innerHTML = '';
                 fetchTree();
             } else {
-                alert('Upload failed!');
+                progressContainer.innerHTML = '';
+                alert(`Upload failed (${xhr.status})`);
             }
+        };
+        xhr.onerror = () => {
+            progressContainer.innerHTML = '';
+            alert('Upload failed (network error)');
         };
 
         xhr.send(formData);

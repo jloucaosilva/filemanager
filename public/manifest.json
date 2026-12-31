@@ -1,4 +1,5 @@
 {
+  "id": "/",
   "name": "FileManager",
   "short_name": "Files",
   "start_url": "/",
