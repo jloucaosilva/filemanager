@@ -1,4 +1,4 @@
-const CACHE_NAME = 'filemanager-static-v1.4.0';  // Bump this to v2, v3, etc. when needed
+const CACHE_NAME = 'filemanager-static-v1.4.1';  // Bump this to v2, v3, etc. when needed
 const STATIC_ASSETS = [
   '/',
   '/content.css',
@@ -60,8 +60,15 @@ self.addEventListener('backgroundfetchsuccess', event => {
   })());
 });
 
+// A Background Fetch fails as a whole when a request fails (on phones a dropped or throttled
+// connection is enough). The browser does not keep the chunks' bodies, so it cannot be restarted
+// from here: the chunks that arrived stay on the server and the page resumes the rest (on its
+// own while it still has the file, or with "Resume" after choosing the same file again).
 self.addEventListener('backgroundfetchfail', event => {
-  event.waitUntil(event.updateUI({ title: 'Upload interrupted — open Files to resume' }));
+  event.waitUntil((async () => {
+    await event.updateUI({ title: 'Upload interrupted — open Files and tap Resume' });
+    for (const client of await self.clients.matchAll()) client.postMessage('refresh');
+  })());
 });
 
 self.addEventListener('backgroundfetchclick', event => {

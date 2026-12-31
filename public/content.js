@@ -100,6 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     fileInput.addEventListener('change', () => {
+        if (resumeTarget) return;   // handled by the "Resume" flow
         selectedFiles = Array.from(fileInput.files);
         renderSelectedFiles();
     });
@@ -194,12 +195,25 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // ---- Uploads: resumable chunks, handed to Background Fetch when the browser has it ----
+    //
+    // The server is the source of truth: it keeps every chunk it got (UPLOAD_DIR/.uploads) and
+    // says which ones are in. The page follows uploads by asking it, so the progress is right
+    // after leaving and returning to the app, and unfinished uploads are listed (and resumed by
+    // choosing the same file again) even after the app was closed.
     const CHUNK_SIZE = 8 * 1024 * 1024;
     const PARALLEL = 3;
+    const POLL_MS = 2000;
+    const STALL_MS = 60000;   // no progress for this long with the app open: upload from the page
     const statusLine = document.createElement('div');
     statusLine.id = 'uploadStatus';
     progressContainer.insertAdjacentElement('afterend', statusLine);
-    let uploading = false;
+    const pendingBox = document.createElement('div');
+    pendingBox.id = 'pendingUploads';
+    statusLine.insertAdjacentElement('afterend', pendingBox);
+    const uploadButton = document.getElementById('uploadButton');
+    let uploading = false;      // this page is running an upload
+    let activeIds = new Set();  // ids of the uploads this page is running
+    let resumeTarget = null;    // pending upload chosen with "Resume"
 
     function setProgress(done, total, text) {
         const percent = total ? Math.min(100, (done / total) * 100) : 0;
@@ -208,6 +222,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function fmtMB(bytes) {
+        if (bytes >= 1024 * 1048576) return `${(bytes / 1073741824).toFixed(2)} GB`;
         return `${(bytes / 1048576).toFixed(1)} MB`;
     }
 
@@ -224,8 +239,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
     }
 
-    function makeJob(file, destination) {
-        const id = 'u' + hashString(`${destination}|${file.name}|${file.size}|${file.lastModified}`) + '-' + file.size.toString(36);
+    function makeJob(file, destination, id) {
+        id = id || 'u' + hashString(`${destination}|${file.name}|${file.size}|${file.lastModified}`) + '-' + file.size.toString(36);
         const total = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
         return { file, destination, id, total };
     }
@@ -243,15 +258,29 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${basePath}/upload/chunk?${p}`;
     }
 
-    async function missingChunks(job) {
+    async function jobStatus(job) {
         const res = await fetch(`${basePath}/upload/status?id=${job.id}`, { cache: 'no-store' });
         if (!res.ok) throw new Error(`status ${res.status}`);
-        const data = await res.json();
+        return res.json();
+    }
+
+    async function missingChunks(job) {
+        const data = await jobStatus(job);
         if (data.done) return [];
         const have = new Set(data.received);
         const missing = [];
         for (let i = 0; i < job.total; i++) if (!have.has(i)) missing.push(i);
         return missing;
+    }
+
+    // Bytes the server has of each job (a finished job counts whole)
+    async function confirmedBytes(jobs) {
+        let bytes = 0, done = 0;
+        for (const job of jobs) {
+            const s = await jobStatus(job);
+            if (s.done) { bytes += job.file.size; done++; } else bytes += s.bytes || 0;
+        }
+        return { bytes, allDone: done === jobs.length };
     }
 
     async function withRetry(fn, onWait) {
@@ -289,6 +318,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const xhr = new XMLHttpRequest();
             xhr.open('POST', chunkUrl(job, index));
             xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.timeout = 10 * 60 * 1000;
             xhr.upload.onprogress = e => onProgress(e.loaded);
             xhr.onload = () => (xhr.status === 200 ? resolve() : reject(new Error(`HTTP ${xhr.status}`)));
             xhr.onerror = () => reject(new Error('network error'));
@@ -297,66 +327,87 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // In-page upload: parallel chunks, retried forever while the page lives.
+    // In-page upload: parallel chunks, retried while the page lives, until the server has every chunk.
     async function uploadInPage(jobs) {
-        const queue = [];
         let totalBytes = 0;
-        let doneBytes = 0;
-        for (const job of jobs) {
-            const missing = await withRetry(() => missingChunks(job),
-                () => setProgress(0, 1, 'Waiting for connection…'));
-            totalBytes += job.file.size;
-            for (let i = 0; i < job.total; i++) {
-                const [s, e] = chunkBounds(job, i);
-                if (missing.includes(i)) queue.push({ job, index: i, bytes: e - s });
-                else doneBytes += e - s;
-            }
-        }
-        const inFlight = new Map();
+        for (const job of jobs) totalBytes += job.file.size;
         const started = Date.now();
-        const startBytes = doneBytes;
-        let waiting = false;
-        const show = () => {
-            let now = doneBytes;
-            for (const v of inFlight.values()) now += v;
-            const secs = (Date.now() - started) / 1000;
-            const speed = secs > 1 ? (now - startBytes) / secs : 0;
-            const text = waiting
-                ? `Connection lost — resuming automatically (${fmtMB(now)} of ${fmtMB(totalBytes)})`
-                : `${fmtMB(now)} of ${fmtMB(totalBytes)}${speed ? ` · ${fmtMB(speed)}/s` : ''}`;
-            setProgress(now, totalBytes, text);
-        };
-        show();
-        const worker = async () => {
-            while (queue.length) {
-                const item = queue.shift();
-                const key = `${item.job.id}:${item.index}`;
-                await withRetry(async () => {
-                    inFlight.set(key, 0);
-                    try {
-                        await sendChunk(item.job, item.index, loaded => { inFlight.set(key, loaded); waiting = false; show(); });
-                    } finally {
-                        inFlight.delete(key);
-                    }
-                }, () => { waiting = true; show(); });
-                doneBytes += item.bytes;
-                show();
+        let startBytes = null;
+        for (;;) {
+            const queue = [];
+            let doneBytes = 0;
+            for (const job of jobs) {
+                const missing = new Set(await withRetry(() => missingChunks(job),
+                    () => statusLine.textContent = 'Waiting for connection…'));
+                for (let i = 0; i < job.total; i++) {
+                    const [s, e] = chunkBounds(job, i);
+                    if (missing.has(i)) queue.push({ job, index: i, bytes: e - s });
+                    else doneBytes += e - s;
+                }
             }
-        };
-        await Promise.all(Array.from({ length: PARALLEL }, worker));
+            if (!queue.length) return;
+            if (startBytes === null) startBytes = doneBytes;
+            const inFlight = new Map();
+            let waiting = false;
+            const show = () => {
+                let now = doneBytes;
+                for (const v of inFlight.values()) now += v;
+                const secs = (Date.now() - started) / 1000;
+                const speed = secs > 1 ? Math.max(0, now - startBytes) / secs : 0;
+                const text = waiting
+                    ? `Connection lost — resuming automatically (${fmtMB(now)} of ${fmtMB(totalBytes)})`
+                    : `${fmtMB(now)} of ${fmtMB(totalBytes)}${speed ? ` · ${fmtMB(speed)}/s` : ''} · keep the app open`;
+                setProgress(now, totalBytes, text);
+            };
+            show();
+            const worker = async () => {
+                while (queue.length) {
+                    const item = queue.shift();
+                    const key = `${item.job.id}:${item.index}`;
+                    await withRetry(async () => {
+                        inFlight.set(key, 0);
+                        try {
+                            await sendChunk(item.job, item.index, loaded => { inFlight.set(key, loaded); waiting = false; show(); });
+                        } finally {
+                            inFlight.delete(key);
+                        }
+                    }, () => { waiting = true; show(); });
+                    doneBytes += item.bytes;
+                    show();
+                }
+            };
+            await Promise.all(Array.from({ length: PARALLEL }, worker));
+            // loop: confirm with the server that nothing is missing
+        }
+    }
+
+    async function bgManager() {
+        if (!('serviceWorker' in navigator) || !('BackgroundFetchManager' in window)) return null;
+        const reg = await navigator.serviceWorker.ready;
+        return reg.backgroundFetch || null;
+    }
+
+    // Background Fetches still running (the service worker may start new ones to retry failures)
+    async function runningBackgroundFetches() {
+        const bf = await bgManager().catch(() => null);
+        if (!bf) return [];
+        const list = [];
+        for (const id of await bf.getIds()) {
+            if (!id.startsWith('upload-')) continue;
+            const bg = await bf.get(id);
+            if (bg && !bg.result) list.push(bg);
+        }
+        return list;
     }
 
     // Background Fetch: the browser keeps uploading after leaving the app/tab.
     async function uploadInBackground(jobs) {
-        if (!('serviceWorker' in navigator) || !('BackgroundFetchManager' in window)) return null;
-        const reg = await navigator.serviceWorker.ready;
-        if (!reg.backgroundFetch) return null;
+        const bf = await bgManager();
+        if (!bf) return null;
         const requests = [];
-        let totalBytes = 0;
         for (const job of jobs) {
             for (const index of await missingChunks(job)) {
                 const [start, end] = chunkBounds(job, index);
-                totalBytes += end - start;
                 requests.push(new Request(chunkUrl(job, index), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
@@ -366,52 +417,197 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!requests.length) return 'done';
         const names = jobs.length === 1 ? jobs[0].file.name : `${jobs.length} files`;
-        return reg.backgroundFetch.fetch(`upload-${Date.now()}`, requests, {
+        return bf.fetch(`upload-${Date.now()}`, requests, {
             title: `Uploading ${names}`,
             icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }]
         });
     }
 
-    // Follow a Background Fetch; resolves true on success, false on failure.
-    function watchBackground(bg) {
-        return new Promise(resolve => {
-            const update = () => {
-                const total = bg.uploadTotal || 1;
-                setProgress(bg.uploaded, total,
-                    `${fmtMB(bg.uploaded)} of ${fmtMB(total)} · continues if you leave the app`);
-                if (bg.result === 'success') { bg.removeEventListener('progress', update); resolve(true); }
-                else if (bg.result === 'failure') { bg.removeEventListener('progress', update); resolve(false); }
-            };
-            bg.addEventListener('progress', update);
-            update();
-        });
+    // Follow uploads running in the background by asking the server. Returns true once the
+    // server has them all, false when no Background Fetch is left to finish them.
+    async function followBackground(jobs) {
+        let totalBytes = 0;
+        for (const job of jobs) totalBytes += job.file.size;
+        let idleSince = null;
+        let lastBytes = -1, lastMove = Date.now(), baseBytes = null;
+        for (;;) {
+            let state = null;
+            try { state = await confirmedBytes(jobs); } catch { /* offline: keep waiting */ }
+            if (state && state.allDone) return true;
+            const running = await runningBackgroundFetches();
+            if (state) {
+                if (baseBytes === null) baseBytes = state.bytes;
+                // the server counts whole chunks; the browser also knows the bytes of chunks still on their way
+                let sent = 0;
+                for (const bg of running) sent += bg.uploaded || 0;
+                const shown = Math.min(totalBytes, Math.max(state.bytes, baseBytes + sent));
+                setProgress(shown, totalBytes,
+                    `${fmtMB(shown)} of ${fmtMB(totalBytes)} · continues if you leave the app`);
+                const moved = state.bytes + sent;
+                if (moved !== lastBytes) { lastBytes = moved; lastMove = Date.now(); }
+            }
+            // The browser may hold a Background Fetch back (battery saver, metered network...).
+            // While the app is open, a stalled one is replaced by the in-page upload.
+            if (running.length && document.visibilityState === 'visible' && Date.now() - lastMove > STALL_MS) {
+                console.warn('[upload] Background Fetch stalled, uploading in page');
+                for (const bg of running) await bg.abort().catch(() => {});
+                return false;
+            }
+            if (running.length) idleSince = null;
+            else if (idleSince === null) idleSince = Date.now();
+            // the service worker needs a moment to start a retry after a failure
+            else if (Date.now() - idleSince > 15000) return false;
+            await waitForRetry(POLL_MS);
+        }
     }
 
     function finishUpload(message) {
         uploading = false;
+        activeIds = new Set();
         uploadButton.disabled = false;
         progressContainer.innerHTML = '';
         statusLine.textContent = message || '';
         fetchTree();
+        refreshPending();
     }
 
-    // If the page was reopened while a Background Fetch is still running, show it.
-    async function resumeBackgroundProgress() {
-        if (!('serviceWorker' in navigator) || !('BackgroundFetchManager' in window)) return;
-        const reg = await navigator.serviceWorker.ready;
-        if (!reg.backgroundFetch) return;
-        for (const id of await reg.backgroundFetch.getIds()) {
-            if (!id.startsWith('upload-')) continue;
-            const bg = await reg.backgroundFetch.get(id);
-            if (!bg || bg.result) continue;
-            uploading = true;
-            uploadButton.disabled = true;
-            const ok = await watchBackground(bg);
-            finishUpload(ok ? 'Upload complete' : 'Upload interrupted — choose the same files again to resume');
+    async function startUpload(jobs) {
+        uploading = true;
+        activeIds = new Set(jobs.map(j => j.id));
+        uploadButton.disabled = true;
+        setProgress(0, 1, 'Starting upload…');
+        refreshPending();
+
+        let ok = false;
+        try {
+            const bg = await uploadInBackground(jobs);
+            if (bg === 'done') ok = true;
+            else if (bg) ok = await followBackground(jobs);
+        } catch (err) {
+            console.warn('[upload] Background Fetch unavailable, uploading in page:', err);
+        }
+        if (!ok) await uploadInPage(jobs);   // also completes whatever the Background Fetch left
+
+        fileInput.value = '';
+        newFolderInput.value = '';
+        selectedFiles = [];
+        renderSelectedFiles();
+        finishUpload('Upload complete');
+    }
+
+    // ---- Unfinished uploads (also those started before the app was closed) ----
+    let pendingTimer = null;
+    let lastPending = [];
+
+    async function refreshPending() {
+        clearTimeout(pendingTimer);
+        let list = lastPending, offline = false;
+        try {
+            const res = await fetch(`${basePath}/upload/pending`, { cache: 'no-store' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            list = lastPending = await res.json();
+        } catch {
+            offline = true;   // keep showing what we knew and ask again soon
+        }
+        const running = (await runningBackgroundFetches().catch(() => [])).length > 0;
+        list = list.filter(p => !activeIds.has(p.id));
+        renderPending(list, running);
+        // keep it moving while something is still uploading in the background
+        if ((running || offline) && !uploading) pendingTimer = setTimeout(refreshPending, offline ? 5000 : POLL_MS);
+    }
+
+    function renderPending(list, running) {
+        pendingBox.innerHTML = '';
+        if (!list.length && running && !uploading) {
+            const title = document.createElement('div');
+            title.className = 'pending-title';
+            title.textContent = 'An upload is starting in the background…';
+            pendingBox.appendChild(title);
+            return;
+        }
+        if (!list.length) return;
+        const title = document.createElement('div');
+        title.className = 'pending-title';
+        title.textContent = running ? 'Uploading in the background' : 'Unfinished uploads';
+        pendingBox.appendChild(title);
+        for (const p of list) {
+            const row = document.createElement('div');
+            row.className = 'pending-upload';
+            const where = p.destination ? `${p.destination}/` : '';
+            const pct = p.size ? Math.floor((p.received / p.size) * 100) : 0;
+            const info = document.createElement('div');
+            info.className = 'pending-info';
+            const name = document.createElement('div');
+            name.className = 'pending-name';
+            name.textContent = `${where}${p.name}`;
+            const bar = document.createElement('div');
+            bar.className = 'pending-bar';
+            bar.innerHTML = `<div style="width:${pct}%"></div>`;
+            const text = document.createElement('div');
+            text.className = 'pending-text';
+            text.textContent = `${fmtMB(p.received)} of ${fmtMB(p.size)} (${pct}%)` +
+                (running ? ' · uploading in the background (Resume here is faster)' : ' · stopped — tap Resume and choose the same file');
+            info.append(name, bar, text);
+            row.appendChild(info);
+            if (!uploading) {
+                const actions = document.createElement('div');
+                actions.className = 'pending-actions';
+                const resume = document.createElement('button');
+                resume.textContent = 'Resume';
+                resume.onclick = () => { resumeTarget = p; fileInput.click(); };
+                if (running) { actions.append(resume); row.appendChild(actions); pendingBox.appendChild(row); continue; }
+                const discard = document.createElement('button');
+                discard.textContent = 'Discard';
+                discard.className = 'remove-button';
+                discard.onclick = async () => {
+                    if (!confirm(`Discard the unfinished upload of ${p.name}?`)) return;
+                    await fetch(`${basePath}/upload/pending?id=${encodeURIComponent(p.id)}`, { method: 'DELETE' }).catch(() => {});
+                    refreshPending();
+                };
+                actions.append(resume, discard);
+                row.appendChild(actions);
+            }
+            pendingBox.appendChild(row);
         }
     }
 
-    const uploadButton = document.getElementById('uploadButton');
+    // A file chosen with "Resume": continue that upload (same name and size)
+    function resumeWith(file) {
+        const p = resumeTarget;
+        resumeTarget = null;
+        if (file.name !== p.name || file.size !== p.size) {
+            alert(`That is not the same file.\nExpected: ${p.name} (${fmtMB(p.size)})\nChosen: ${file.name} (${fmtMB(file.size)})`);
+            return;
+        }
+        resumeInPage(makeJob(file, p.destination, p.id));
+    }
+
+    // Resume from this page (a Background Fetch of a closed page may still be crawling: stop it)
+    async function resumeInPage(job) {
+        for (const bg of await runningBackgroundFetches().catch(() => [])) await bg.abort().catch(() => {});
+        uploading = true;
+        activeIds = new Set([job.id]);
+        uploadButton.disabled = true;
+        refreshPending();
+        await uploadInPage([job]);
+        finishUpload('Upload complete');
+    }
+
+    fileInput.addEventListener('change', () => {
+        if (!resumeTarget || !fileInput.files.length) return;
+        const file = fileInput.files[0];
+        fileInput.value = '';
+        selectedFiles = [];
+        renderSelectedFiles();
+        resumeWith(file);
+    });
+    fileInput.addEventListener('cancel', () => { resumeTarget = null; });
+
+    // Coming back to the app: show the real state right away
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && !uploading) { refreshPending(); fetchTree(); }
+    });
+    window.addEventListener('pageshow', e => { if (e.persisted && !uploading) refreshPending(); });
 
     uploadForm.addEventListener('submit', async e => {
         e.preventDefault();
@@ -421,30 +617,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const parent = folderSelect.value;
         const newFolder = newFolderInput.value.trim();
         const destination = newFolder ? (parent ? `${parent}/${newFolder}` : newFolder) : parent;
-        const jobs = selectedFiles.map(f => makeJob(f, destination));
-
-        uploading = true;
-        uploadButton.disabled = true;
-        setProgress(0, 1, 'Starting upload…');
-
-        let ok = false;
-        try {
-            const bg = await uploadInBackground(jobs);
-            if (bg === 'done') ok = true;
-            else if (bg) ok = await watchBackground(bg);
-        } catch (err) {
-            console.warn('[upload] Background Fetch unavailable, uploading in page:', err);
-        }
-        if (!ok) await uploadInPage(jobs);   // also completes whatever a failed Background Fetch left
-
-        fileInput.value = '';
-        newFolderInput.value = '';
-        selectedFiles = [];
-        renderSelectedFiles();
-        finishUpload('Upload complete');
+        startUpload(selectedFiles.map(f => makeJob(f, destination)));
     });
 
-    resumeBackgroundProgress().catch(err => console.warn('[upload] resume check failed:', err));
+    refreshPending();
 
     dropZone.addEventListener('dragover', e => {
         e.preventDefault();
@@ -478,6 +654,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (event.data === 'refresh') {
                 console.log('[ws] Refresh message received');
                 fetchTree();
+                refreshPending();
             }
         });
 
@@ -498,7 +675,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	
 	// Register service worker
 	if ('serviceWorker' in navigator) {
-		navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'refresh') fetchTree(); });
+		navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'refresh') { fetchTree(); refreshPending(); } });
 		navigator.serviceWorker.register('/sw.js')
 			.then(reg => console.log('[sw] Registered', reg.scope))
 			.catch(err => console.error('[sw] Registration failed', err));

@@ -1,4 +1,4 @@
-console.log("version: 1.4.0");
+console.log("version: 1.4.1");
 
 const express = require('express');
 const fs = require('fs');
@@ -178,7 +178,47 @@ app.get(`${BASE_PATH}/upload/status`, (req, res) => {
     if (!ID_RE.test(id)) return res.status(400).json({ error: 'bad id' });
     if (completed.has(id)) return res.json({ received: [], done: completed.get(id).path });
     const meta = loadMeta(id);
-    res.json({ received: meta ? [...meta.received] : [] });
+    res.set('Cache-Control', 'no-store');
+    res.json({ received: meta ? [...meta.received] : [], bytes: meta ? bytesReceived(meta) : 0 });
+});
+
+function bytesReceived(meta) {
+    let bytes = 0;
+    for (const i of meta.received) bytes += i === meta.total - 1 ? meta.size - i * meta.chunkSize : meta.chunkSize;
+    return bytes;
+}
+
+// Unfinished uploads, so the page can show them (and resume them) after being reopened
+app.get(`${BASE_PATH}/upload/pending`, (req, res) => {
+    const list = [];
+    let files = [];
+    try { files = fs.readdirSync(PARTIAL_DIR).filter(f => f.endsWith('.json')); } catch {}
+    for (const f of files) {
+        const id = f.slice(0, -5);
+        if (!ID_RE.test(id) || completed.has(id)) continue;
+        const meta = loadMeta(id);
+        if (!meta) continue;
+        let updated = meta.created;
+        try { updated = fs.statSync(metaPath(id)).mtimeMs; } catch {}
+        list.push({
+            id, name: meta.name, destination: meta.destination, size: meta.size,
+            received: bytesReceived(meta), chunks: meta.received.size, total: meta.total,
+            writing: meta.writing.size, updated
+        });
+    }
+    list.sort((a, b) => b.updated - a.updated);
+    res.set('Cache-Control', 'no-store').json(list);
+});
+
+// Throw away an unfinished upload
+app.delete(`${BASE_PATH}/upload/pending`, (req, res) => {
+    const id = String(req.query.id || '');
+    if (!ID_RE.test(id)) return res.status(400).json({ error: 'bad id' });
+    uploads.delete(id);
+    fs.rmSync(partPath(id), { force: true });
+    fs.rmSync(metaPath(id), { force: true });
+    console.log('[upload] Discarded:', id);
+    res.json({ ok: true });
 });
 
 // One chunk: POST /upload/chunk?id=&index=&chunkSize=&size=&name=&destination=
@@ -215,8 +255,12 @@ app.post(`${BASE_PATH}/upload/chunk`, (req, res) => {
         return res.status(409).json({ error: 'upload parameters changed' });
     }
 
-    if (meta.received.has(index) || meta.writing.has(index)) {
+    if (meta.received.has(index)) {
         return drainThen(req, () => res.json({ ok: true, duplicate: true, received: meta.received.size, total: meta.total }));
+    }
+    if (meta.writing.has(index)) {
+        // Another request is still writing this chunk (maybe a stalled one): let the client retry later
+        return drainThen(req, () => res.status(503).json({ error: 'chunk in progress' }));
     }
 
     const expected = index === total - 1 ? size - index * chunkSize : chunkSize;

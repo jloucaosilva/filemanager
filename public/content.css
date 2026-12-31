@@ -198,3 +198,60 @@ form {
     border-radius: 4px;
     cursor: pointer;
 }
+
+#pendingUploads {
+    margin-top: 12px;
+}
+
+.pending-title {
+    font-weight: bold;
+    margin-bottom: 6px;
+}
+
+.pending-upload {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    background: #2c2c2c;
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+}
+
+.pending-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.pending-name {
+    overflow-wrap: anywhere;
+    font-size: 14px;
+}
+
+.pending-bar {
+    height: 8px;
+    background: #444;
+    border-radius: 4px;
+    margin: 6px 0 4px;
+    overflow: hidden;
+}
+
+.pending-bar > div {
+    height: 100%;
+    background: #ff9800;
+}
+
+.pending-text {
+    font-size: 12px;
+    color: #bbb;
+}
+
+.pending-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.pending-actions button {
+    padding: 6px 10px;
+}
