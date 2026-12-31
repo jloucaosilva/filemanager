@@ -58,7 +58,7 @@ cd ~/docker
 if [ -f filemanager/package.json ]; then
   v=`$(grep -m1 '"version"' filemanager/package.json | sed 's/[^0-9.]//g' | tr -d .)
   dest=filemanager-bak-`$(date +%Y%m%d)-v`$v
-  if [ ! -e "`$dest" ]; then cp -a filemanager "`$dest"; echo "   backup em ~/docker/`$dest"; else echo "   backup ~/docker/`$dest já existe"; fi
+  if [ ! -e "`$dest" ]; then cp -a filemanager "`$dest" && touch "`$dest"; echo "   backup em ~/docker/`$dest"; else echo "   backup ~/docker/`$dest já existe"; fi
   ls -1dt filemanager-bak-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
 fi
 "@) -replace "`r", "")
