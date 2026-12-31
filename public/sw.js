@@ -1,4 +1,4 @@
-const CACHE_NAME = 'filemanager-static-v1.4.2';  // Bump this to v2, v3, etc. when needed
+const CACHE_NAME = 'filemanager-static-v1.4.3';  // Bump this to v2, v3, etc. when needed
 const STATIC_ASSETS = [
   '/',
   '/content.css',

@@ -356,7 +356,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const speed = secs > 1 ? Math.max(0, now - startBytes) / secs : 0;
                 const text = waiting
                     ? `Connection lost — resuming automatically (${fmtMB(now)} of ${fmtMB(totalBytes)})`
-                    : `${fmtMB(now)} of ${fmtMB(totalBytes)}${speed ? ` · ${fmtMB(speed)}/s` : ''} · keep the app open`;
+                    : `${fmtMB(now)} of ${fmtMB(totalBytes)}${speed ? ` · ${fmtMB(speed)}/s` : ''} · keep the app open (the screen stays on)`;
                 setProgress(now, totalBytes, text);
             };
             show();
@@ -442,7 +442,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (const bg of running) sent += bg.uploaded || 0;
                 const shown = Math.min(totalBytes, Math.max(state.bytes, baseBytes + sent));
                 setProgress(shown, totalBytes,
-                    `${fmtMB(shown)} of ${fmtMB(totalBytes)} · continues if you leave the app`);
+                    `${fmtMB(shown)} of ${fmtMB(totalBytes)} · on a phone keep the app open (the screen stays on)`);
                 const moved = state.bytes + sent;
                 if (moved !== lastBytes) { lastBytes = moved; lastMove = Date.now(); }
             }
@@ -461,7 +461,39 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // Keep the phone screen on while uploading: Android freezes the page when the screen locks.
+    // The browser drops the lock whenever the page is hidden, so take it again on return.
+    let wakeLock = null;
+    let wantWakeLock = false;
+
+    async function acquireWakeLock() {
+        if (!wantWakeLock || wakeLock || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+        try {
+            wakeLock = await navigator.wakeLock.request('screen');
+            wakeLock.addEventListener('release', () => { wakeLock = null; });
+            if (!wantWakeLock) releaseWakeLock();   // the upload ended while we were asking
+        } catch (err) {
+            console.warn('[upload] Could not keep the screen on:', err);
+        }
+    }
+
+    function releaseWakeLock() {
+        const lock = wakeLock;
+        wakeLock = null;
+        if (lock) lock.release().catch(() => {});
+    }
+
+    function keepScreenOn(on) {
+        wantWakeLock = on;
+        if (on) acquireWakeLock(); else releaseWakeLock();
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') acquireWakeLock();
+    });
+
     function finishUpload(message) {
+        keepScreenOn(false);
         uploading = false;
         activeIds = new Set();
         uploadButton.disabled = false;
@@ -472,6 +504,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function startUpload(jobs) {
+        keepScreenOn(true);
         uploading = true;
         activeIds = new Set(jobs.map(j => j.id));
         uploadButton.disabled = true;
@@ -584,6 +617,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Resume from this page (a Background Fetch of a closed page may still be crawling: stop it)
     async function resumeInPage(job) {
+        keepScreenOn(true);
         for (const bg of await runningBackgroundFetches().catch(() => [])) await bg.abort().catch(() => {});
         uploading = true;
         activeIds = new Set([job.id]);
