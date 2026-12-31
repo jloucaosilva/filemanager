@@ -1,4 +1,4 @@
-console.log("version: 1.3.4");
+console.log("version: 1.4.0");
 
 const express = require('express');
 const fs = require('fs');
@@ -68,7 +68,200 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage });
 
-// Upload endpoint
+// ---------------------------------------------------------------------------
+// Resumable chunked uploads
+//
+// The client splits each file into fixed-size chunks and POSTs them (raw
+// body) to /upload/chunk, in any order and possibly in parallel, from the page
+// or from a Background Fetch run by the service worker. Each chunk is written
+// at its offset into UPLOAD_DIR/.uploads/<id>.part; when every chunk is in, the
+// server moves the file to its destination. GET /upload/status says which
+// chunks are already in, so an interrupted upload resumes where it stopped.
+// ---------------------------------------------------------------------------
+const PARTIAL_DIR = path.join(UPLOAD_DIR, '.uploads');
+const PARTIAL_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const MAX_CHUNK_SIZE = 64 * 1024 * 1024;
+fs.mkdirSync(PARTIAL_DIR, { recursive: true });
+
+const uploads = new Map();   // id -> meta (kept in memory, mirrored to <id>.json)
+const completed = new Map(); // id -> { path, at }: late/duplicate chunks of finished uploads
+
+function safeJoin(base, rel) {
+    const target = path.resolve(base, '.' + path.sep + (rel || ''));
+    const root = path.resolve(base);
+    if (target !== root && !target.startsWith(root + path.sep)) return null;
+    return target;
+}
+
+function cleanFileName(name) {
+    const base = path.basename(String(name || '').replace(/\\/g, '/'));
+    const cleaned = base.replace(/[\u0000-\u001f<>:"|?*]/g, '_').trim();
+    return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'file';
+}
+
+function uniqueTarget(dir, name) {
+    const ext = path.extname(name);
+    const base = path.basename(name, ext);
+    let candidate = name;
+    let counter = 1;
+    while (fs.existsSync(path.join(dir, candidate))) {
+        candidate = `${base} (${counter})${ext}`;
+        counter++;
+    }
+    return path.join(dir, candidate);
+}
+
+const metaPath = id => path.join(PARTIAL_DIR, `${id}.json`);
+const partPath = id => path.join(PARTIAL_DIR, `${id}.part`);
+
+function loadMeta(id) {
+    if (uploads.has(id)) return uploads.get(id);
+    try {
+        const meta = JSON.parse(fs.readFileSync(metaPath(id), 'utf8'));
+        meta.received = new Set(meta.received);
+        meta.writing = new Set();
+        uploads.set(id, meta);
+        return meta;
+    } catch {
+        return null;
+    }
+}
+
+function saveMeta(meta) {
+    const { writing, received, ...rest } = meta;
+    fs.writeFileSync(metaPath(meta.id), JSON.stringify({ ...rest, received: [...received] }));
+}
+
+function finalizeUpload(meta) {
+    const destDir = safeJoin(UPLOAD_DIR, meta.destination);
+    fs.mkdirSync(destDir, { recursive: true });
+    const target = uniqueTarget(destDir, meta.name);
+    fs.renameSync(partPath(meta.id), target);
+    fs.rmSync(metaPath(meta.id), { force: true });
+    uploads.delete(meta.id);
+    completed.set(meta.id, { path: path.relative(UPLOAD_DIR, target).replace(/\\/g, '/'), at: Date.now() });
+    meta.done = path.relative(UPLOAD_DIR, target).replace(/\\/g, '/');
+    console.log('[upload] Completed:', meta.done, `(${meta.size} bytes)`);
+    return meta.done;
+}
+
+function cleanupPartials() {
+    const now = Date.now();
+    for (const [id, c] of completed) if (now - c.at > 24 * 3600 * 1000) completed.delete(id);
+    try {
+        for (const f of fs.readdirSync(PARTIAL_DIR)) {
+            const full = path.join(PARTIAL_DIR, f);
+            if (now - fs.statSync(full).mtimeMs > PARTIAL_MAX_AGE_MS) {
+                fs.rmSync(full, { force: true });
+                uploads.delete(f.replace(/\.(part|json)$/, ''));
+            }
+        }
+    } catch (err) {
+        console.error('[upload] cleanup failed:', err.message);
+    }
+}
+cleanupPartials();
+setInterval(cleanupPartials, 6 * 3600 * 1000).unref();
+
+// Read and discard a request body, then answer (answering early drops the connection).
+function drainThen(req, fn) {
+    req.on('end', fn);
+    req.on('error', () => {});
+    req.resume();
+}
+
+const ID_RE = /^[a-z0-9-]{8,80}$/;
+
+// Which chunks of an upload the server already has
+app.get(`${BASE_PATH}/upload/status`, (req, res) => {
+    const id = String(req.query.id || '');
+    if (!ID_RE.test(id)) return res.status(400).json({ error: 'bad id' });
+    if (completed.has(id)) return res.json({ received: [], done: completed.get(id).path });
+    const meta = loadMeta(id);
+    res.json({ received: meta ? [...meta.received] : [] });
+});
+
+// One chunk: POST /upload/chunk?id=&index=&chunkSize=&size=&name=&destination=
+app.post(`${BASE_PATH}/upload/chunk`, (req, res) => {
+    const q = req.query;
+    const id = String(q.id || '');
+    const index = Number(q.index);
+    const chunkSize = Number(q.chunkSize);
+    const size = Number(q.size);
+    if (!ID_RE.test(id) || !Number.isInteger(index) || index < 0 ||
+        !Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_CHUNK_SIZE ||
+        !Number.isInteger(size) || size < 0) {
+        return res.status(400).json({ error: 'bad parameters' });
+    }
+    const total = Math.max(1, Math.ceil(size / chunkSize));
+    if (index >= total) return res.status(400).json({ error: 'bad index' });
+    if (completed.has(id)) {
+        return drainThen(req, () => res.json({ ok: true, duplicate: true, done: completed.get(id).path }));
+    }
+
+    let meta = loadMeta(id);
+    if (!meta) {
+        const destination = String(q.destination || '');
+        if (!safeJoin(UPLOAD_DIR, destination)) return res.status(400).json({ error: 'bad destination' });
+        meta = {
+            id, size, chunkSize, total, destination,
+            name: cleanFileName(q.name),
+            received: new Set(), writing: new Set(), created: Date.now()
+        };
+        fs.closeSync(fs.openSync(partPath(id), 'a'));
+        uploads.set(id, meta);
+        saveMeta(meta);
+    } else if (meta.size !== size || meta.chunkSize !== chunkSize) {
+        return res.status(409).json({ error: 'upload parameters changed' });
+    }
+
+    if (meta.received.has(index) || meta.writing.has(index)) {
+        return drainThen(req, () => res.json({ ok: true, duplicate: true, received: meta.received.size, total: meta.total }));
+    }
+
+    const expected = index === total - 1 ? size - index * chunkSize : chunkSize;
+    meta.writing.add(index);
+    let written = 0;
+    let failed = false;
+    const out = fs.createWriteStream(partPath(id), { flags: 'r+', start: index * chunkSize });
+
+    const fail = (status, msg) => {
+        if (failed) return;
+        failed = true;
+        meta.writing.delete(index);
+        out.destroy();
+        if (!res.headersSent) res.status(status).json({ error: msg });
+    };
+
+    req.on('data', buf => {
+        written += buf.length;
+        if (written > expected) {
+            fail(400, 'chunk too large');
+            req.destroy();
+        }
+    });
+    req.on('aborted', () => fail(499, 'aborted'));
+    req.on('error', () => fail(499, 'aborted'));
+    out.on('error', err => fail(500, err.message));
+    out.on('finish', () => {
+        if (failed) return;
+        meta.writing.delete(index);
+        if (written !== expected) return res.status(400).json({ error: `incomplete chunk (${written}/${expected})` });
+        meta.received.add(index);
+        try {
+            let done = null;
+            if (meta.received.size === meta.total && !meta.done) done = finalizeUpload(meta);
+            else saveMeta(meta);
+            res.json({ ok: true, received: meta.received.size, total: meta.total, done });
+        } catch (err) {
+            console.error('[upload] finalize failed:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+    req.pipe(out);
+});
+
+// Upload endpoint (single request, multipart; kept for older clients)
 app.post(`${BASE_PATH}/upload`, upload.array('files'), (req, res) => {
     console.log('[upload] Received:', req.files.map(f => f.originalname));
     res.send('Files uploaded successfully');
@@ -168,7 +361,7 @@ function broadcastRefresh() {
 }
 
 // Watch for changes in UPLOAD_DIR
-chokidar.watch(UPLOAD_DIR, { ignoreInitial: true, depth: 5 })
+chokidar.watch(UPLOAD_DIR, { ignoreInitial: true, depth: 5, ignored: p => path.basename(p).startsWith('.') && p !== UPLOAD_DIR })
     .on('add', broadcastRefresh)
     .on('unlink', broadcastRefresh)
     .on('addDir', broadcastRefresh)

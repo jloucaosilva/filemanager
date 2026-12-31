@@ -72,6 +72,19 @@ form {
     margin-top: 10px;
 }
 
+#uploadStatus {
+    font-size: 13px;
+    color: #bbb;
+    text-align: center;
+    min-height: 1em;
+    margin-bottom: 10px;
+}
+
+#uploadButton:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
 .progress-bar {
     height: 10px;
     background-color: #4caf50;

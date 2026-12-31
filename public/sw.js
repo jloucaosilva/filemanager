@@ -1,4 +1,4 @@
-const CACHE_NAME = 'filemanager-static-v1.3.4';  // Bump this to v2, v3, etc. when needed
+const CACHE_NAME = 'filemanager-static-v1.4.0';  // Bump this to v2, v3, etc. when needed
 const STATIC_ASSETS = [
   '/',
   '/content.css',
@@ -49,4 +49,21 @@ self.addEventListener('fetch', event => {
         .catch(() => caches.match(event.request))
     );
   }
+});
+
+// Background Fetch uploads (started by content.js): the browser keeps sending
+// the chunks after the app/tab is left; the server assembles the files itself.
+self.addEventListener('backgroundfetchsuccess', event => {
+  event.waitUntil((async () => {
+    await event.updateUI({ title: 'Upload complete' });
+    for (const client of await self.clients.matchAll()) client.postMessage('refresh');
+  })());
+});
+
+self.addEventListener('backgroundfetchfail', event => {
+  event.waitUntil(event.updateUI({ title: 'Upload interrupted — open Files to resume' }));
+});
+
+self.addEventListener('backgroundfetchclick', event => {
+  event.waitUntil(self.clients.openWindow('/'));
 });
